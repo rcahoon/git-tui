@@ -5,6 +5,7 @@ import curses
 import locale
 import os
 import re
+import signal
 import subprocess
 import textwrap
 import queue
@@ -79,6 +80,7 @@ HELP_LINES = [
     '  Esc / Backspace     Go to the previous pane',
     '  n p                 Next / previous hunk (diff)',
     '  r                   Refresh',
+    '  e                   Open the selected file in the Git editor',
     '  Q                   Quit',
     '',
     'Staging (Uncommitted changes)',
@@ -664,6 +666,9 @@ class Repo:
     def discard_patch(self, patch, zero_context):
         args = ['apply', '--reverse', '--whitespace=nowarn'] + (['--unidiff-zero'] if zero_context else [])
         self.run(*args, '-', input=patch.encode('utf-8', 'surrogateescape'))
+
+    def editor(self):
+        return self.run('var', 'GIT_EDITOR').decode('utf-8', 'replace').strip()
 
     def message(self, rev='HEAD'):
         return self.run('log', '-1', '--format=%B', rev, '--').decode('utf-8', 'replace').rstrip()
@@ -1461,6 +1466,42 @@ class App:
             dialog.error = ''
             dialog.editor.key(ch, self.dialog_rows())
 
+    def edit_file(self):
+        entry = self.current_file()
+        if entry is None:
+            self.flash('No file selected', True)
+            return
+        path = os.path.join(self.repo.root, entry.path)
+        if not os.path.isfile(path):
+            self.flash('%s is not in the working tree' % display(entry.path), True)
+            return
+        try:
+            editor = self.repo.editor()
+        except (GitError, OSError) as e:
+            self.flash(str(e), True)
+            return
+        sys.stdout.write(MOUSE_DRAG_OFF)
+        sys.stdout.flush()
+        curses.def_prog_mode()
+        curses.endwin()
+        handlers = [(sig, signal.signal(sig, signal.SIG_IGN)) for sig in (signal.SIGINT, signal.SIGQUIT)]
+        try:
+            code = subprocess.call(['sh', '-c', editor + ' "$@"', editor, path], cwd=self.repo.root)
+            error = 'Editor exited with code %d' % code if code else None
+        except OSError as e:
+            error = str(e)
+        finally:
+            for sig, handler in handlers:
+                signal.signal(sig, handler)
+            curses.reset_prog_mode()
+            sys.stdout.write(MOUSE_DRAG_ON)
+            sys.stdout.flush()
+            curses.flushinp()
+            self.scr.clear()
+        if error:
+            self.flash(error, True)
+        self.refresh()
+
     def refresh(self):
         self.request_commits(need=True)
         if self.uncommitted:
@@ -2000,6 +2041,8 @@ class App:
             self.open_commit()
         elif ch == ord('D'):
             self.discard()
+        elif ch == ord('e'):
+            self.edit_file()
         elif ch == curses.KEY_RESIZE:
             pass
         elif self.focus == 'diff':
