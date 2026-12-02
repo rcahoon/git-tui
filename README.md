@@ -10,7 +10,7 @@ A terminal UI for browsing a Git repository. Pure Python 3.8+ standard library (
 - **Left pane:** files changed in the selected commit. For uncommitted changes it shows unstaged changes on top and staged changes below.
 - **Right pane:** `git diff` output for the selected file, in color.
 
-Keys: `Tab`/`Shift-Tab` switch pane, `↑↓`/`jk` move or scroll, `PgUp`/`PgDn` (half a page), `g`/`G`, `←→`/`hl` scroll the diff horizontally, `n`/`p` next/previous hunk, `Enter`/`Esc` go to the next/previous pane, `r` refresh, `?` help, `q` quit. Mouse: click to focus a pane and select an item, wheel to scroll.
+Keys: `Tab`/`Shift-Tab` switch pane, `↑↓`/`jk` move or scroll, `PgUp`/`PgDn` (half a page), `g`/`G`, `←→`/`hl` scroll the diff horizontally, `n`/`p` next/previous hunk, `Enter`/`Esc` go to the next/previous pane, `r` refresh, `?` help, `Q` (Shift-Q) quit. Mouse: click to focus a pane and select an item, wheel to scroll.
 
 Staging (with "Uncommitted changes" selected):
 

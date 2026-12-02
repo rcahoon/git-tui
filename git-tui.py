@@ -79,7 +79,7 @@ HELP_LINES = [
     '  Esc / Backspace     Go to the previous pane',
     '  n p                 Next / previous hunk (diff)',
     '  r                   Refresh',
-    '  q                   Quit',
+    '  Q                   Quit',
     '',
     'Staging (Uncommitted changes)',
     '  s / u               Stage / unstage the selected files, or the',
@@ -1566,7 +1566,7 @@ class App:
         view.top = max(0, min(view.top, len(view.items) - ih))
         footer = footer_right = None
         if name == 'commits':
-            footer = 'Tab pane · ↑↓ select · s/u stage/unstage · D discard · v select range · C commit · ? help · q quit'
+            footer = 'Tab pane · ↑↓ select · s/u stage/unstage · D discard · v select range · C commit · ? help · Q quit'
             if self.message and time.monotonic() - self.message_time < 4:
                 color = curses.COLOR_RED if self.message_error else curses.COLOR_GREEN
                 footer_right = (self.message, (color, curses.A_BOLD))
@@ -1979,7 +1979,7 @@ class App:
             if ch != curses.KEY_RESIZE:
                 self.show_help = False
             return True
-        if ch == ord('q'):
+        if ch == ord('Q'):
             return False
         if ch == ord('?'):
             self.show_help = True
