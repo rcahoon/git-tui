@@ -6,6 +6,7 @@ import locale
 import os
 import re
 import subprocess
+import textwrap
 import queue
 import sys
 import termios
@@ -83,6 +84,9 @@ HELP_LINES = [
     'Staging (Uncommitted changes)',
     '  s / u               Stage / unstage the selected files, or the',
     '                      selected lines when the diff pane is focused',
+    '  D                   Discard the selected unstaged files, or the selected',
+    '                      unstaged lines when the diff pane is focused',
+    '                      (asks to confirm)',
     '  v                   Start / stop selecting a range of files or lines',
     '  Shift-Up Shift-Down Extend the selection (also K J)',
     '  Esc                 Clear the selection',
@@ -649,6 +653,18 @@ class Repo:
         else:
             self.run('rm', '-r', '-q', '-f', '--cached', '--ignore-unmatch', '--', *paths)
 
+    def discard_files(self, entries):
+        paths = [p for e in entries if e.kind != 'untracked' for p in (e.old, e.path) if p]
+        untracked = [e.path for e in entries if e.kind == 'untracked']
+        if paths:
+            self.run('restore', '--worktree', '--', *paths)
+        if untracked:
+            self.run('clean', '-f', '-q', '--', *untracked)
+
+    def discard_patch(self, patch, zero_context):
+        args = ['apply', '--reverse', '--whitespace=nowarn'] + (['--unidiff-zero'] if zero_context else [])
+        self.run(*args, '-', input=patch.encode('utf-8', 'surrogateescape'))
+
     def message(self, rev='HEAD'):
         return self.run('log', '-1', '--format=%B', rev, '--').decode('utf-8', 'replace').rstrip()
 
@@ -914,6 +930,15 @@ class TextEditor:
         return self.row - self.top, x - self.left
 
 
+class Confirm:
+    def __init__(self, title, text, work, message, check=None):
+        self.title = title
+        self.text = text
+        self.work = work
+        self.message = message
+        self.check = check
+
+
 class CommitDialog:
     def __init__(self, amend, text, files):
         self.amend = amend
@@ -961,6 +986,7 @@ class App:
         self.amend = False
         self.dragging = None
         self.dialog = None
+        self.confirm = None
         self.drafts = {}
         self.cursor_visible = False
         self.last_activity = time.monotonic()
@@ -1268,6 +1294,86 @@ class App:
         message = '%s %d line%s' % (verb, len(selected), '' if len(selected) == 1 else 's')
         self.run_action(lambda: self.repo.apply_patch(patch, not stage, zero_context), message)
 
+    def discard(self):
+        if not self.uncommitted:
+            self.flash('Select "Uncommitted changes" to discard changes', True)
+        elif self.action_running:
+            self.flash('Still applying the previous change', True)
+        elif self.focus == 'diff':
+            self.discard_lines()
+        else:
+            self.discard_file()
+
+    def discard_file(self):
+        name = self.focus if self.focus in ('unstaged', 'staged') else self.active
+        if name == 'staged':
+            self.flash('Only unstaged changes can be discarded; press u to unstage', True)
+            return
+        entries = self.views[name].selected()
+        if not entries:
+            self.flash('No file selected', True)
+            return
+        what = display(entries[0].path) if len(entries) == 1 else '%d files' % len(entries)
+        if all(e.kind == 'untracked' for e in entries):
+            text = 'Delete untracked %s%s?' % ('file ' if len(entries) == 1 else '', what)
+        else:
+            text = 'Discard the unstaged changes to %s?' % what
+            if any(e.kind == 'untracked' for e in entries):
+                text += ' Untracked files are deleted.'
+        text += " This can't be undone."
+        self.confirm = Confirm('Discard', text, lambda: self.repo.discard_files(entries),
+                               'Discarded %s' % what)
+
+    def discard_lines(self):
+        dv = self.diff
+        entry = self.current_file()
+        if entry is None or dv.raw is None:
+            self.flash("Lines of this diff can't be discarded", True)
+            return
+        if entry.kind in STAGED_KINDS:
+            self.flash('Only unstaged changes can be discarded; press u to unstage', True)
+            return
+        if dv.gen != self.action_gen:
+            self.flash('Wait for the diff to refresh', True)
+            return
+        selected = selected_changes(dv.raw, *dv.selection())
+        result = build_patch(dv.raw, selected, True) if selected else None
+        if result is None:
+            self.flash('No changed lines selected', True)
+            return
+        patch, zero_context = result
+        raw = list(dv.raw)
+        lines = '%d line%s' % (len(selected), '' if len(selected) == 1 else 's')
+        text = "Discard %s of %s in the working tree? This can't be undone." % (lines, display(entry.path))
+
+        def check():
+            if dv.raw != raw or self.current_file() != entry:
+                return 'The diff changed; select the lines again'
+            return None
+        self.confirm = Confirm('Discard', text, lambda: self.repo.discard_patch(patch, zero_context),
+                               'Discarded %s' % lines, check)
+
+    def confirm_key(self, ch):
+        if ch == curses.KEY_MOUSE:
+            try:
+                curses.getmouse()
+            except curses.error:
+                pass
+            return
+        if ch == curses.KEY_RESIZE:
+            return
+        confirm, self.confirm = self.confirm, None
+        if ch not in (ord('y'), ord('Y')):
+            self.flash('Cancelled')
+            return
+        error = confirm.check() if confirm.check else None
+        if error:
+            self.flash(error, True)
+        elif self.action_running:
+            self.flash('Still applying the previous change', True)
+        else:
+            self.run_action(confirm.work, confirm.message)
+
     def run_action(self, work, message):
         self.action_running = True
         self.jobs['action'].submit(work, lambda r: self.action_done(message, r))
@@ -1460,7 +1566,7 @@ class App:
         view.top = max(0, min(view.top, len(view.items) - ih))
         footer = footer_right = None
         if name == 'commits':
-            footer = 'Tab pane · ↑↓ select · s/u stage/unstage · v select range · C commit · ? help · q quit'
+            footer = 'Tab pane · ↑↓ select · s/u stage/unstage · D discard · v select range · C commit · ? help · q quit'
             if self.message and time.monotonic() - self.message_time < 4:
                 color = curses.COLOR_RED if self.message_error else curses.COLOR_GREEN
                 footer_right = (self.message, (color, curses.A_BOLD))
@@ -1579,6 +1685,18 @@ class App:
             return None
         return y + 2 + crow, x + 2 + ccol
 
+    def draw_confirm(self, height, width):
+        confirm = self.confirm
+        w = min(width - 4, 64)
+        lines = textwrap.wrap(confirm.text, w - 4) or ['']
+        h = min(height - 2, len(lines) + 4)
+        y, x = (height - h) // 2, (width - w) // 2
+        for row in range(h):
+            self.put(y + row, x, ' ' * w, self.attr())
+        self.box((y, x, h, w), confirm.title, True, 'y confirm · any other key cancels')
+        for row, line in enumerate(lines[:h - 4]):
+            self.draw_segs(y + 2 + row, x + 2, w - 4, [seg(line, -1, curses.A_BOLD)])
+
     def draw_help(self, height, width):
         w = min(width - 2, max(len(line) for line in HELP_LINES) + 4)
         h = min(height - 2, len(HELP_LINES) + 2)
@@ -1621,6 +1739,8 @@ class App:
         if self.show_help:
             self.draw_help(height, width)
         cursor = self.draw_dialog(height, width) if self.dialog is not None else None
+        if self.confirm is not None:
+            self.draw_confirm(height, width)
         self.set_cursor(cursor is not None)
         if cursor is not None:
             try:
@@ -1849,6 +1969,9 @@ class App:
                 self.set_focus(name)
 
     def handle_key(self, ch):
+        if self.confirm is not None:
+            self.confirm_key(ch)
+            return True
         if self.dialog is not None:
             self.dialog_key(ch)
             return True
@@ -1875,6 +1998,8 @@ class App:
             self.toggle_amend()
         elif ch == ord('C'):
             self.open_commit()
+        elif ch == ord('D'):
+            self.discard()
         elif ch == curses.KEY_RESIZE:
             pass
         elif self.focus == 'diff':
