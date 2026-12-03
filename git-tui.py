@@ -81,6 +81,7 @@ HELP_LINES = [
     '  n p                 Next / previous hunk (diff)',
     '  r                   Refresh',
     '  e                   Open the selected file in the Git editor',
+    '  m                   Run git mergetool on the selected unmerged file',
     '  Q                   Quit',
     '',
     'Staging (Uncommitted changes)',
@@ -1529,14 +1530,27 @@ class App:
         except (GitError, OSError) as e:
             self.flash(str(e), True)
             return
+        self.run_interactive(['sh', '-c', editor + ' "$@"', editor, path], 'Editor')
+
+    def merge_file(self):
+        entry = self.current_file()
+        if entry is None:
+            self.flash('No file selected', True)
+            return
+        if entry.kind != 'unstaged' or entry.status != 'U':
+            self.flash('%s is not unmerged' % display(entry.path), True)
+            return
+        self.run_interactive(['git', 'mergetool', '--', entry.path], 'Merge tool', env=self.repo.env)
+
+    def run_interactive(self, argv, name, env=None):
         sys.stdout.write(MOUSE_DRAG_OFF)
         sys.stdout.flush()
         curses.def_prog_mode()
         curses.endwin()
         handlers = [(sig, signal.signal(sig, signal.SIG_IGN)) for sig in (signal.SIGINT, signal.SIGQUIT)]
         try:
-            code = subprocess.call(['sh', '-c', editor + ' "$@"', editor, path], cwd=self.repo.root)
-            error = 'Editor exited with code %d' % code if code else None
+            code = subprocess.call(argv, cwd=self.repo.root, env=env)
+            error = '%s exited with code %d' % (name, code) if code else None
         except OSError as e:
             error = str(e)
         finally:
@@ -2092,6 +2106,8 @@ class App:
             self.discard()
         elif ch == ord('e'):
             self.edit_file()
+        elif ch == ord('m'):
+            self.merge_file()
         elif ch == curses.KEY_RESIZE:
             pass
         elif self.focus == 'diff':

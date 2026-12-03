@@ -21,6 +21,7 @@ Navigating:
 - `Enter`/`Esc` go to the next/previous pane
 - `r` refresh
 - `e` open the selected file in the Git editor
+- `m` run `git mergetool` on the selected unmerged (`U`) file
 - `?` help
 - `Q` (Shift-Q) quit
 - Mouse: click to focus a pane and select an item, wheel to scroll.
