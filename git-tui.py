@@ -487,6 +487,10 @@ def same_structure(lines, raw):
     return True
 
 
+def entry_paths(entries):
+    return [p for e in entries for p in (e.old, e.path) if p]
+
+
 def parse_name_status(data, kind):
     tokens = data.split(b'\0')
     entries = []
@@ -576,8 +580,9 @@ class Repo:
             raise GitError('There is no commit to amend')
         return self.parent(head)
 
-    def status(self, amend=False):
-        out = self.run('status', '--porcelain=v1', '-z', '--untracked-files=all', '--find-renames')
+    def status(self, amend=False, paths=None):
+        untracked = 'all' if paths is None else 'no'
+        out = self.run('status', '--porcelain=v1', '-z', '--untracked-files=' + untracked, '--find-renames')
         tokens = out.split(b'\0')
         unstaged, staged = [], []
         i = 0
@@ -602,11 +607,14 @@ class Repo:
                     staged.append(FileEntry(x, path, old if x in 'RC' else None, 'staged'))
                 if y != ' ':
                     unstaged.append(FileEntry(y, path, old if y in 'RC' else None, 'unstaged'))
+        if paths:
+            out = self.run('ls-files', '--others', '--exclude-standard', '-z', '--', *paths)
+            unstaged += [FileEntry('?', os.fsdecode(p), None, 'untracked') for p in out.split(b'\0') if p]
         unstaged.sort(key=lambda e: e.path)
         if amend:
             out = self.run('diff', '--cached', '--name-status', '-z', '-M', self.amend_base())
             staged = [e for e in parse_name_status(out, 'amend') if e.status != 'U']
-        return unstaged, staged, amend
+        return unstaged, staged, amend, paths
 
     def is_empty(self, entry, rev):
         if entry.kind in ('unstaged', 'untracked'):
@@ -654,11 +662,11 @@ class Repo:
         return lines, raw
 
     def stage_files(self, entries):
-        paths = [p for e in entries for p in (e.old, e.path) if p]
+        paths = entry_paths(entries)
         self.run('add', '-A', '--', *paths)
 
     def unstage_files(self, entries):
-        paths = [p for e in entries for p in (e.old, e.path) if p]
+        paths = entry_paths(entries)
         base = self.amend_base() if any(e.kind == 'amend' for e in entries) else self.head()
         if base and base != self.empty_tree:
             self.run('reset', '-q', base, '--', *paths, ok=(0, 1))
@@ -946,11 +954,12 @@ class TextEditor:
 
 
 class Confirm:
-    def __init__(self, title, text, work, message, check=None):
+    def __init__(self, title, text, work, message, paths, check=None):
         self.title = title
         self.text = text
         self.work = work
         self.message = message
+        self.paths = paths
         self.check = check
 
 
@@ -993,10 +1002,10 @@ class App:
         self.status_loaded = False
         self.diff_target = None
         self.results = queue.Queue()
-        self.jobs = {name: Job(self.results) for name in ('commits', 'files', 'status', 'diff', 'state', 'action')}
+        self.jobs = {name: Job(self.results) for name in ('commits', 'files', 'status', 'quick_status', 'diff', 'state', 'action')}
         self.action_gen = 0
         self.action_running = False
-        self.status_req = self.status_shown = self.status_need = 0
+        self.status_req = self.status_shown = self.status_need = self.status_applied = 0
         self.diff_req = self.diff_shown = self.diff_need = 0
         self.commits_req = self.commits_shown = self.commits_need = 0
         self.amend = False
@@ -1180,13 +1189,14 @@ class App:
             self.files.set(result)
             self.load_diff()
 
-    def request_status(self, need=False):
+    def request_status(self, need=False, paths=None):
         amend = self.amend
         self.status_req += 1
         req = self.status_req
         if need:
             self.status_need = req
-        self.jobs['status'].submit(lambda: self.repo.status(amend), lambda r: self.apply_status(req, r))
+        job = self.jobs['status' if paths is None else 'quick_status']
+        job.submit(lambda: self.repo.status(amend, paths), lambda r: self.apply_status(req, r))
 
     def unavailable(self, action):
         if self.branch_mode:
@@ -1210,10 +1220,18 @@ class App:
             self.status_shown = max(self.status_shown, req)
             self.flash(str(result), True)
             return
-        unstaged, staged, amend = result
+        unstaged, staged, amend, paths = result
         if amend != self.amend:
             return
         self.status_shown = max(self.status_shown, req)
+        if req < self.status_applied:
+            return
+        self.status_applied = req
+        if paths is not None:
+            touched = set(paths)
+            unstaged = sorted(unstaged + [e for e in self.unstaged.items
+                                          if e.kind == 'untracked' and e.path not in touched],
+                              key=lambda e: e.path)
         before = self.current_file() if self.uncommitted else None
         key = lambda e: e.path
         self.unstaged.set(unstaged, key)
@@ -1302,7 +1320,7 @@ class App:
             work = self.repo.stage_files if stage else self.repo.unstage_files
             verb = 'Staged' if stage else 'Unstaged'
             what = display(entries[0].path) if len(entries) == 1 else '%d files' % len(entries)
-            self.run_action(lambda: work(entries), '%s %s' % (verb, what))
+            self.run_action(lambda: work(entries), '%s %s' % (verb, what), entry_paths(entries))
 
     def stage_lines(self, stage):
         dv = self.diff
@@ -1324,7 +1342,8 @@ class App:
         patch, zero_context = result
         verb = 'Staged' if stage else 'Unstaged'
         message = '%s %d line%s' % (verb, len(selected), '' if len(selected) == 1 else 's')
-        self.run_action(lambda: self.repo.apply_patch(patch, not stage, zero_context), message)
+        self.run_action(lambda: self.repo.apply_patch(patch, not stage, zero_context), message,
+                        entry_paths([entry]))
 
     def discard(self):
         if not self.uncommitted:
@@ -1354,7 +1373,7 @@ class App:
                 text += ' Untracked files are deleted.'
         text += " This can't be undone."
         self.confirm = Confirm('Discard', text, lambda: self.repo.discard_files(entries),
-                               'Discarded %s' % what)
+                               'Discarded %s' % what, entry_paths(entries))
 
     def discard_lines(self):
         dv = self.diff
@@ -1383,7 +1402,7 @@ class App:
                 return 'The diff changed; select the lines again'
             return None
         self.confirm = Confirm('Discard', text, lambda: self.repo.discard_patch(patch, zero_context),
-                               'Discarded %s' % lines, check)
+                               'Discarded %s' % lines, entry_paths([entry]), check)
 
     def confirm_key(self, ch):
         if ch == curses.KEY_MOUSE:
@@ -1404,24 +1423,24 @@ class App:
         elif self.action_running:
             self.flash('Still applying the previous change', True)
         else:
-            self.run_action(confirm.work, confirm.message)
+            self.run_action(confirm.work, confirm.message, confirm.paths)
 
-    def run_action(self, work, message):
+    def run_action(self, work, message, paths):
         self.action_running = True
-        self.jobs['action'].submit(work, lambda r: self.action_done(message, r))
+        self.jobs['action'].submit(work, lambda r: self.action_done(message, paths, r))
 
-    def action_done(self, message, result):
+    def action_done(self, message, paths, result):
         if isinstance(result, Exception):
             self.flash(str(result), True)
         else:
             self.flash(message)
-        self.after_change()
+        self.after_change(paths)
 
-    def after_change(self):
+    def after_change(self, paths):
         self.action_gen += 1
         self.action_running = False
         self.diff.anchor = self.unstaged.anchor = self.staged.anchor = None
-        self.request_status(need=True)
+        self.request_status(need=True, paths=paths)
         self.load_diff(keep=True, need=True)
 
     def draft_key(self):
@@ -1475,7 +1494,7 @@ class App:
             self.amend = False
         self.flash('%s %s' % ('Amended' if amend else 'Committed', result))
         self.request_commits(need=True)
-        self.after_change()
+        self.after_change([])
 
     def dialog_key(self, ch):
         dialog = self.dialog
