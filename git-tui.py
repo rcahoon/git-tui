@@ -508,9 +508,10 @@ def parse_name_status(data, kind):
 
 
 class Repo:
-    def __init__(self, path):
+    def __init__(self, ref=None):
+        self.ref = ref
         self.env = dict(os.environ, GIT_OPTIONAL_LOCKS='0', GIT_LITERAL_PATHSPECS='1', GIT_PAGER='cat', PAGER='cat')
-        self.root = path
+        self.root = '.'
         root, object_format = self.run('rev-parse', '--show-toplevel', '--show-object-format').split(b'\n')[:2]
         self.root = os.fsdecode(root)
         self.empty_tree, self.empty_blob = EMPTY_OBJECTS.get(object_format.decode(), EMPTY_OBJECTS['sha1'])
@@ -538,8 +539,17 @@ class Repo:
         head = self.head()
         return 'detached at %s' % head[:10] if head else 'detached HEAD'
 
+    def resolve(self, ref):
+        return self.run('rev-parse', '-q', '--verify', '--end-of-options', ref + '^{commit}',
+                        ok=(0, 1, 128)).strip().decode() or None
+
     def state(self):
-        return self.head(), self.branch()
+        if self.ref is None:
+            return self.head(), self.branch()
+        rev = self.resolve(self.ref)
+        if rev is None:
+            raise GitError('%s: not a valid branch or commit' % self.ref)
+        return rev, self.ref
 
     def commits(self, limit, head):
         if head is None:
@@ -964,8 +974,9 @@ class App:
         self.views = {'commits': self.commits, 'files': self.files,
                       'unstaged': self.unstaged, 'staged': self.staged}
         self.diff = DiffView()
-        self.focus = 'unstaged'
-        self.active = 'unstaged'
+        self.branch_mode = repo.ref is not None
+        self.focus = 'commits' if self.branch_mode else 'unstaged'
+        self.active = 'files' if self.branch_mode else 'unstaged'
         self.rects = {}
         self.commit_limit = COMMIT_BATCH
         self.more_commits = False
@@ -996,9 +1007,15 @@ class App:
         self.cursor_visible = False
         self.last_activity = time.monotonic()
         self.init_colors()
-        self.commits.set([UNCOMMITTED])
+        if self.branch_mode:
+            self.head_state = repo.state()
+            commits = repo.commits(self.commit_limit, self.head_state[0])
+            self.more_commits = len(commits) >= self.commit_limit
+            self.commits.set(commits)
+        else:
+            self.commits.set([UNCOMMITTED])
+            self.request_commits()
         self.on_commit_changed()
-        self.request_commits()
 
     # ----- colors -----
 
@@ -1120,9 +1137,11 @@ class App:
         if isinstance(result, Exception):
             self.flash(str(result), True)
             return
+        if self.branch_mode and not result[1]:
+            return
         self.head_state, commits, limit = result
         self.more_commits = len(commits) >= limit
-        found = self.commits.set([UNCOMMITTED] + commits, lambda c: c.rev)
+        found = self.commits.set(commits if self.branch_mode else [UNCOMMITTED] + commits, lambda c: c.rev)
         if not found:
             self.commits.sel = self.commits.top = 0
             self.on_commit_changed()
@@ -1169,7 +1188,15 @@ class App:
             self.status_need = req
         self.jobs['status'].submit(lambda: self.repo.status(amend), lambda r: self.apply_status(req, r))
 
+    def unavailable(self, action):
+        if self.branch_mode:
+            return 'Cannot %s while viewing a branch' % action
+        return 'Select "Uncommitted changes" to %s' % action
+
     def toggle_amend(self):
+        if not self.uncommitted:
+            self.flash(self.unavailable('toggle amend mode'), True)
+            return
         if not self.amend and self.head_state[0] is None:
             self.flash('There is no commit to amend', True)
             return
@@ -1254,7 +1281,7 @@ class App:
 
     def stage(self, stage):
         if not self.uncommitted:
-            self.flash('Select "Uncommitted changes" to stage or unstage', True)
+            self.flash(self.unavailable('stage or unstage'), True)
         elif self.jobs['action'].busy:
             self.flash('Still applying the previous change', True)
         elif self.focus == 'diff':
@@ -1301,7 +1328,7 @@ class App:
 
     def discard(self):
         if not self.uncommitted:
-            self.flash('Select "Uncommitted changes" to discard changes', True)
+            self.flash(self.unavailable('discard changes'), True)
         elif self.action_running:
             self.flash('Still applying the previous change', True)
         elif self.focus == 'diff':
@@ -1401,10 +1428,13 @@ class App:
         return ('amend', self.head_state[0]) if self.amend else 'new'
 
     def open_commit(self):
+        if not self.uncommitted:
+            self.flash(self.unavailable('commit'), True)
+            return
         if self.action_running:
             self.flash('Still applying the previous change', True)
             return
-        if self.status_loaded and self.uncommitted and not self.amend and not self.staged.items:
+        if self.status_loaded and not self.amend and not self.staged.items:
             self.flash('Nothing staged to commit', True)
             return
         text = self.drafts.get(self.draft_key())
@@ -1414,7 +1444,7 @@ class App:
             except GitError as e:
                 self.flash(str(e), True)
                 return
-        files = len(self.staged.items) if self.status_loaded and self.uncommitted else None
+        files = len(self.staged.items) if self.status_loaded else None
         self.dialog = CommitDialog(self.amend, text or '', files)
 
     def submit_commit(self):
@@ -2146,10 +2176,12 @@ def set_process_title(title):
 
 def main(argv):
     if len(argv) > 2 or (len(argv) == 2 and argv[1] in ('-h', '--help')):
-        print('usage: %s [REPOSITORY_PATH]' % os.path.basename(argv[0]))
+        print('usage: %s [BRANCH]' % os.path.basename(argv[0]))
         return 0 if len(argv) == 2 else 2
     try:
-        repo = Repo(argv[1] if len(argv) > 1 else '.')
+        repo = Repo(argv[1] if len(argv) > 1 else None)
+        if repo.ref is not None:
+            repo.state()
     except (GitError, OSError) as e:
         print('error: %s' % e, file=sys.stderr)
         return 1
@@ -2160,6 +2192,9 @@ def main(argv):
         curses.wrapper(lambda scr: App(scr, repo).run())
     except KeyboardInterrupt:
         pass
+    except GitError as e:
+        print('error: %s' % e, file=sys.stderr)
+        return 1
     return 0
 
 
